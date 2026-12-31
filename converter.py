@@ -7,6 +7,7 @@ import re
 import argparse
 import subprocess
 import shutil
+import tempfile
 import xml.etree.ElementTree as ET
 import sys
 
@@ -212,7 +213,26 @@ def build_danmaku_cmd(danmaku_path: Path, size: str, output: Path):
     ]
 
 
-def generate_merge_video(group_dir: Path) -> list[list[str]]:
+def blv_inputs(parts: list[Path], temp_dir: str) -> list[str]:
+    if len(parts) == 1:
+        return ["-i", str(parts[0])]
+
+    def part_order(path: Path):
+        return (0, int(path.stem)) if path.stem.isdecimal() else (1, path.name)
+
+    # Multiple -i options select streams, not consecutive pieces of the same video.
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=temp_dir, suffix=".ffconcat", delete=False
+    ) as manifest:
+        for part in sorted(parts, key=part_order):
+            path = part.absolute().as_posix()
+            if "\n" in path or "\r" in path:
+                raise ValueError("BLV 文件路径不能包含换行符")
+            manifest.write("file '" + path.replace("'", "'\\''") + "'\n")
+    return ["-f", "concat", "-safe", "0", "-i", manifest.name]
+
+
+def generate_merge_video(group_dir: Path, temp_dir: str) -> list[list[str]]:
     cmds = []
     folders = dir_folder(group_dir)
     logger.info(f"处理 {group_dir}: {len(folders)} 子文件夹")
@@ -227,6 +247,7 @@ def generate_merge_video(group_dir: Path) -> list[list[str]]:
         title = illegal_filter(data["title"])
         part = illegal_filter(data["page_data"].get("part", data["title"]))
         vid_file = search_file(item, "video.m4s")
+        is_blv = not vid_file
         if not vid_file:
             flvs = list(item.rglob("lua.*"))
             vid_file = list(flvs[0].rglob("*.blv")) if flvs else None
@@ -245,7 +266,9 @@ def generate_merge_video(group_dir: Path) -> list[list[str]]:
             ass = args.output / name.replace(".mp4", ".ass")
 
         inputs = []
-        if isinstance(vid_file, list):
+        if is_blv:
+            inputs = blv_inputs(vid_file, temp_dir)
+        elif isinstance(vid_file, list):
             for f in vid_file:
                 inputs += ["-i", str(f)]
         else:
@@ -288,8 +311,9 @@ logger.info(f"开始处理: {args.file}")
 if not args.file.exists():
     logger.error(f"路径不存在: {args.file}")
     sys.exit(1)
-tasks = []
-for grp in dir_folder(args.file):
-    tasks.extend(generate_merge_video(grp))
-with ThreadPoolExecutor(max_workers=args.thread) as ex:
-    ex.map(run_command, tasks)
+with tempfile.TemporaryDirectory() as temp_dir:
+    tasks = []
+    for grp in dir_folder(args.file):
+        tasks.extend(generate_merge_video(grp, temp_dir))
+    with ThreadPoolExecutor(max_workers=args.thread) as ex:
+        ex.map(run_command, tasks)
